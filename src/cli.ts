@@ -1,19 +1,43 @@
 #!/usr/bin/env node
 import {
+  calculateLiveAllInCost,
   calculateLivePosition,
+  compareLiveFeeTiers,
   executeLeverageUpdate,
   fetchFeeSchedule,
   fetchMarginSchedules,
+  fetchMultiWalletFeeAudit,
   fetchUserFeeReport,
+  parseAddressList,
 } from './client.js';
 import {
+  allInRows,
+  feeScheduleRows,
+  multiWalletRows,
+  resolveExportFormat,
+  tierComparisonRows,
+  userFeeRows,
+  writeExport,
+  type ExportRow,
+} from './export.js';
+import {
+  formatAllInCost,
   formatFeeSchedule,
+  formatFeeTierComparison,
   formatLeveragePlan,
   formatMarginSchedules,
+  formatMultiWalletFeeAudit,
   formatPositionCalc,
   formatUserFeeReport,
 } from './format.js';
-import type { ExecutionRole, MarginMode, MarketKind, TradeSide } from './types.js';
+import type {
+  ExecutionMix,
+  ExecutionRole,
+  MarginMode,
+  MarketKind,
+  OrderBookSide,
+  TradeSide,
+} from './types.js';
 
 interface ParsedArgs {
   command: string;
@@ -76,6 +100,9 @@ Usage:
   hl-fees tiers [--market perp|spot|all] [--staking] [--testnet] [--json]
   hl-fees calc --coin BTC --side long|short --size 1 --leverage 10 [options]
   hl-fees user <0xAddress> [--days 14] [--testnet] [--json]
+  hl-fees user --addresses <0xA,0xB,...> [--days 14] [--testnet] [--json] [--out file]
+  hl-fees all-in --coin BTC --side buy|sell --usd 50000 [--round-trip] [--user 0xAddress] [options]
+  hl-fees tiers-compare --monthly-volume 10000000 [--role taker|maker|mixed] [--market perp|spot]
   hl-fees margins [--coin BTC] [--top 15] [--testnet] [--json]
   hl-fees set-leverage --coin BTC --leverage 10 [--margin cross|isolated] [--live] [--testnet] [--json]
 
@@ -95,7 +122,54 @@ Calc options:
   --user <0xAddress>      Use a wallet's live Hyperliquid fee tier instead of base rates
   --testnet               Query Hyperliquid testnet
   --json                  Print raw JSON output
+
+All-in options:
+  --coin <symbol>         Perp symbol (BTC) or spot pair (HYPE/USDC, @107)
+  --market <perp|spot>    Market type (defaults to spot for pairs with / or @)
+  --side <buy|sell>       Order direction (long and short are accepted too)
+  --usd <amount>          Order size in USD notional
+  --size <number>         Order size in base asset units (use either --usd or --size)
+  --round-trip            Add the opposite exit leg on the current book
+  --user <0xAddress>      Use a wallet's live maker and taker fee rates
+
+Tier comparison options:
+  --monthly-volume <usd>  Monthly trading volume to price across tiers
+  --volume-14d <usd>      Override the 14-day volume used to place the current tier
+  --role <mix>            taker, maker, or mixed (50% maker, 50% taker)
+  --user <0xAddress>      Use a wallet's live 14-day volume
+
+Export options (tiers, user, all-in, tiers-compare):
+  --out <file>            Write results to a file
+  --format <fmt>          csv, json, or jsonl (inferred from the file extension)
 `);
+}
+
+
+function maybeExport(flags: Record<string, string | boolean>, rows: ExportRow[], payload: unknown): void {
+  const out = strFlag(flags, 'out');
+  if (!out) {
+    if (flags.format !== undefined) {
+      throw new Error('--format requires --out <file>.');
+    }
+    return;
+  }
+  const format = resolveExportFormat(out, strFlag(flags, 'format'));
+  writeExport(out, format, rows, payload);
+  console.error(`Wrote ${format.toUpperCase()} export to ${out}`);
+}
+
+function parseSide(raw: string | undefined): OrderBookSide {
+  const side = (raw ?? 'buy').toLowerCase();
+  if (side === 'buy' || side === 'long') return 'buy';
+  if (side === 'sell' || side === 'short') return 'sell';
+  throw new Error(`Invalid --side "${side}". Use buy or sell.`);
+}
+
+function parseMarket(raw: string | undefined): MarketKind | undefined {
+  if (raw === undefined) return undefined;
+  const m = raw.toLowerCase();
+  if (m === 'perp' || m === 'spot') return m;
+  throw new Error(`Invalid --market "${raw}". Use perp or spot.`);
 }
 
 async function main(): Promise<void> {
@@ -118,6 +192,7 @@ async function main(): Promise<void> {
       } else {
         console.log(formatFeeSchedule(schedule, market, showStaking));
       }
+      maybeExport(flags, feeScheduleRows(schedule), schedule);
       return;
     }
 
@@ -163,6 +238,22 @@ async function main(): Promise<void> {
     }
 
     case 'user': {
+      const multi = strFlag(flags, 'addresses');
+      if (multi !== undefined || positionals.length > 1) {
+        const addresses = parseAddressList([multi, ...positionals, strFlag(flags, 'address')]);
+        if (addresses.length === 0) {
+          throw new Error('user --addresses requires at least one wallet address.');
+        }
+        const days = numFlag(flags, 'days') ?? 14;
+        const audit = await fetchMultiWalletFeeAudit(addresses, days, { testnet });
+        if (asJson) {
+          console.log(JSON.stringify(audit, null, 2));
+        } else {
+          console.log(formatMultiWalletFeeAudit(audit));
+        }
+        maybeExport(flags, multiWalletRows(audit), audit);
+        return;
+      }
       const address = positionals[0] ?? strFlag(flags, 'address') ?? strFlag(flags, 'user');
       if (!address) {
         throw new Error('user requires a wallet address: hl-fees user <0xAddress>');
@@ -174,6 +265,7 @@ async function main(): Promise<void> {
       } else {
         console.log(formatUserFeeReport(report));
       }
+      maybeExport(flags, userFeeRows([report]), report);
       return;
     }
 
@@ -221,6 +313,65 @@ async function main(): Promise<void> {
           console.log('Exchange response:', JSON.stringify(outcome.response));
         }
       }
+      return;
+    }
+
+    case 'all-in':
+    case 'cost': {
+      const coin = strFlag(flags, 'coin') ?? positionals[0];
+      if (!coin) {
+        throw new Error('all-in requires --coin <symbol>.');
+      }
+      const usd = numFlag(flags, 'usd');
+      const size = numFlag(flags, 'size');
+      if ((usd === undefined) === (size === undefined)) {
+        throw new Error('all-in requires exactly one of --usd <amount> or --size <base units>.');
+      }
+      const result = await calculateLiveAllInCost({
+        coin,
+        market: parseMarket(strFlag(flags, 'market')),
+        side: parseSide(strFlag(flags, 'side') ?? positionals[1]),
+        usd,
+        size,
+        roundTrip: Boolean(flags['round-trip']),
+        user: strFlag(flags, 'user'),
+        testnet,
+      });
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(formatAllInCost(result));
+      }
+      maybeExport(flags, allInRows(result), result);
+      return;
+    }
+
+    case 'tiers-compare':
+    case 'compare': {
+      const monthly = numFlag(flags, 'monthly-volume');
+      const user = strFlag(flags, 'user');
+      if (monthly === undefined && !user) {
+        throw new Error('tiers-compare requires --monthly-volume <usd> or --user <0xAddress>.');
+      }
+      const role = (strFlag(flags, 'role') ?? 'taker').toLowerCase() as ExecutionMix;
+      if (role !== 'taker' && role !== 'maker' && role !== 'mixed') {
+        throw new Error(`Invalid --role "${role}". Use taker, maker, or mixed.`);
+      }
+      const market = parseMarket(strFlag(flags, 'market')) ?? 'perp';
+      const result = await compareLiveFeeTiers({
+        monthlyVolumeUsd: monthly ?? 0,
+        volume14dUsd: numFlag(flags, 'volume-14d'),
+        market,
+        role,
+        user,
+        testnet,
+      });
+      if (asJson) {
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        console.log(formatFeeTierComparison(result));
+      }
+      maybeExport(flags, tierComparisonRows(result), result);
       return;
     }
 

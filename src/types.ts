@@ -150,3 +150,152 @@ export interface LeverageUpdatePlan {
   warnings: string[];
   dryRun: boolean;
 }
+
+export type OrderBookSide = 'buy' | 'sell';
+export type CostScenario = 'taker' | 'mixed' | 'maker';
+export type ExecutionMix = 'maker' | 'taker' | 'mixed';
+export type ExportFormat = 'csv' | 'json' | 'jsonl';
+
+export interface BookLevel {
+  px: number;
+  sz: number;
+  n?: number;
+}
+
+export interface SweepFill {
+  base: number;
+  notionalUsd: number;
+  avgPx: number | null;
+  levelsUsed: number;
+  filledFully: boolean;
+  filledRatio: number;
+}
+
+export interface AllInCostInput {
+  coin: string;
+  bookCoin?: string;
+  market: MarketKind;
+  side: OrderBookSide;
+  usd?: number;
+  size?: number;
+  roundTrip?: boolean;
+  bids: readonly BookLevel[];
+  asks: readonly BookLevel[];
+  makerRate: number;
+  takerRate: number;
+  feeSource: string;
+  network?: 'mainnet' | 'testnet';
+}
+
+export interface CostBreakdown {
+  scenario: CostScenario;
+  side: OrderBookSide;
+  role: 'maker' | 'taker';
+  feeRate: number;
+  avgPx: number | null;
+  filledBase: number;
+  filledNotionalUsd: number;
+  levelsUsed: number;
+  filledFully: boolean;
+  feeUsd: number;
+  feeBps: number;
+  spreadCostUsd: number;
+  spreadCostBps: number;
+  slippageUsd: number;
+  slippageBps: number;
+  priceCostUsd: number;
+  totalCostUsd: number;
+  totalCostBps: number;
+}
+
+export interface AllInCostResult {
+  network: 'mainnet' | 'testnet';
+  coin: string;
+  bookCoin: string;
+  market: MarketKind;
+  side: OrderBookSide;
+  roundTrip: boolean;
+  requestedUsd: number | null;
+  requestedSize: number | null;
+  bestBid: number;
+  bestAsk: number;
+  mid: number;
+  spread: number;
+  spreadBps: number;
+  bidLevels: number;
+  askLevels: number;
+  feeSource: string;
+  makerRate: number;
+  takerRate: number;
+  scenarios: CostBreakdown[];
+  legs: {
+    taker: { entry: CostBreakdown; exit?: CostBreakdown };
+    maker: { entry: CostBreakdown; exit?: CostBreakdown };
+    mixed?: { entry: CostBreakdown; exit: CostBreakdown };
+  };
+  makerSavingsUsd: number;
+  makerSavingsBps: number;
+  warnings: string[];
+}
+
+export interface FeeTierComparisonInput {
+  schedule: FeeScheduleSummary;
+  monthlyVolumeUsd: number;
+  volume14dUsd?: number;
+  market?: MarketKind;
+  role?: ExecutionMix;
+}
+
+export interface FeeTierRow {
+  tier: number;
+  minVolume14dUsd: number;
+  makerRate: number;
+  takerRate: number;
+  effectiveRate: number;
+  monthlyFeeUsd: number;
+  monthlySavingVsBaseUsd: number;
+  extra14dVolumeNeededUsd: number;
+  reached: boolean;
+  current: boolean;
+}
+
+export interface StakingSavingRow {
+  tier: number;
+  minHypeStaked: number;
+  discountPct: number;
+  monthlyFeeUsd: number;
+  monthlySavingUsd: number;
+  monthlySavingVsBaseUsd: number;
+}
+
+export interface FeeTierComparison {
+  network: 'mainnet' | 'testnet';
+  market: MarketKind;
+  role: ExecutionMix;
+  monthlyVolumeUsd: number;
+  volume14dUsd: number;
+  currentTier: number;
+  baseMonthlyFeeUsd: number;
+  tiers: FeeTierRow[];
+  staking: StakingSavingRow[];
+}
+
+export interface MultiWalletFeeAudit {
+  network: 'mainnet' | 'testnet';
+  days: number;
+  wallets: UserFeeReport[];
+  errors: Array<{ address: string; error: string }>;
+  totals: {
+    walletCount: number;
+    rolling14dVolumeUsd: number;
+    fillCount: number;
+    totalFillNotionalUsd: number;
+    totalTradingFeesPaidUsd: number;
+    totalBuilderFeesPaidUsd: number;
+    netFundingUsd: number;
+    totalClosedPnlUsd: number;
+    effectiveFeeBps: number;
+    lowestPerpTakerRate: number | null;
+    highestPerpTakerRate: number | null;
+  };
+}

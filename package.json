@@ -1,6 +1,6 @@
 {
   "name": "hyperliquid-fee-calculator",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "TypeScript CLI and library for Hyperliquid trading fees, VIP and staking discount tiers, leverage margin schedules, funding costs, PnL, and liquidation price calculations via @siebly/hyperliquid-api.",
   "type": "module",
   "main": "./dist/index.js",

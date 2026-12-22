@@ -14,7 +14,14 @@ import type {
   PositionCalcResult,
   TradeSide,
   UserFeeReport,
+  AllInCostResult,
+  FeeTierComparison,
+  ExecutionMix,
+  MarketKind,
+  MultiWalletFeeAudit,
+  OrderBookSide,
 } from './types.js';
+import { calculateAllInCost, compareFeeTiers, normaliseLevels } from './cost.js';
 
 const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
@@ -328,4 +335,225 @@ export async function executeLeverageUpdate(params: {
     plan: { ...plan, dryRun: false },
     response,
   };
+}
+
+export interface ResolvedMarket {
+  market: MarketKind;
+  displayCoin: string;
+  bookCoin: string;
+}
+
+/**
+ * Resolve a CLI coin into the book identifier used by getOrderBook().
+ * Perps use the symbol directly (BTC). Spot accepts PURR/USDC, HYPE/USDC, or @107.
+ */
+export async function resolveMarketCoin(
+  client: RestClient,
+  coin: string,
+  market?: MarketKind,
+): Promise<ResolvedMarket> {
+  const raw = coin.trim();
+  const looksSpot = raw.includes('/') || raw.startsWith('@');
+  const kind: MarketKind = market ?? (looksSpot ? 'spot' : 'perp');
+
+  if (kind === 'perp') {
+    const [meta] = await client.getPerpAssetContexts();
+    const match = meta.universe.find((a) => a.name.toUpperCase() === raw.toUpperCase());
+    if (!match) {
+      throw new Error(`Unknown Hyperliquid perp market: ${raw}. For spot pairs use --market spot with e.g. HYPE/USDC.`);
+    }
+    return { market: 'perp', displayCoin: match.name, bookCoin: match.name };
+  }
+
+  const spot = await client.getSpotMetadata();
+  if (raw.startsWith('@')) {
+    const idx = Number(raw.slice(1));
+    const pair = spot.universe.find((u) => u.index === idx);
+    if (!pair) throw new Error(`Unknown Hyperliquid spot market: ${raw}`);
+    const base = spot.tokens.find((t) => t.index === pair.tokens[0]);
+    const quote = spot.tokens.find((t) => t.index === pair.tokens[1]);
+    const display = pair.name.startsWith('@') && base && quote ? `${base.name}/${quote.name}` : pair.name;
+    return { market: 'spot', displayCoin: display, bookCoin: pair.name };
+  }
+
+  const direct = spot.universe.find((u) => u.name.toUpperCase() === raw.toUpperCase());
+  if (direct) return { market: 'spot', displayCoin: direct.name, bookCoin: direct.name };
+
+  if (raw.includes('/')) {
+    const [baseName, quoteName = 'USDC'] = raw.split('/');
+    for (const pair of spot.universe) {
+      const base = spot.tokens.find((t) => t.index === pair.tokens[0]);
+      const quote = spot.tokens.find((t) => t.index === pair.tokens[1]);
+      if (
+        base?.name.toUpperCase() === baseName.toUpperCase() &&
+        quote?.name.toUpperCase() === quoteName.toUpperCase()
+      ) {
+        return { market: 'spot', displayCoin: `${base.name}/${quote.name}`, bookCoin: pair.name };
+      }
+    }
+  }
+  throw new Error(`Unknown Hyperliquid spot market: ${raw}`);
+}
+
+export interface LiveAllInParams {
+  coin: string;
+  market?: MarketKind;
+  side: OrderBookSide;
+  usd?: number;
+  size?: number;
+  roundTrip?: boolean;
+  user?: string;
+  testnet?: boolean;
+}
+
+export async function calculateLiveAllInCost(params: LiveAllInParams): Promise<AllInCostResult> {
+  const client = createClient({ testnet: params.testnet });
+  const resolved = await resolveMarketCoin(client, params.coin, params.market);
+  const [book, fees] = await Promise.all([
+    client.getOrderBook({ coin: resolved.bookCoin }),
+    client.getUserFees({ user: params.user ?? ZERO_ADDRESS }),
+  ]);
+  if (!book) {
+    throw new Error(`No order book returned for ${resolved.displayCoin}.`);
+  }
+
+  const spot = resolved.market === 'spot';
+  const makerRate = params.user
+    ? Number(spot ? fees.userSpotAddRate : fees.userAddRate)
+    : Number(spot ? fees.feeSchedule.spotAdd : fees.feeSchedule.add);
+  const takerRate = params.user
+    ? Number(spot ? fees.userSpotCrossRate : fees.userCrossRate)
+    : Number(spot ? fees.feeSchedule.spotCross : fees.feeSchedule.cross);
+
+  return calculateAllInCost({
+    coin: resolved.displayCoin,
+    bookCoin: resolved.bookCoin,
+    market: resolved.market,
+    side: params.side,
+    usd: params.usd,
+    size: params.size,
+    roundTrip: params.roundTrip,
+    bids: normaliseLevels(book.levels[0] ?? []),
+    asks: normaliseLevels(book.levels[1] ?? []),
+    makerRate,
+    takerRate,
+    feeSource: params.user ? `wallet ${params.user}` : 'base tier',
+    network: params.testnet ? 'testnet' : 'mainnet',
+  });
+}
+
+export interface TierCompareParams {
+  monthlyVolumeUsd: number;
+  volume14dUsd?: number;
+  market?: MarketKind;
+  role?: ExecutionMix;
+  user?: string;
+  testnet?: boolean;
+}
+
+export async function compareLiveFeeTiers(
+  params: TierCompareParams,
+): Promise<FeeTierComparison & { wallet?: { address: string; rolling14dVolumeUsd: number; currentVipTier: number } }> {
+  const schedule = await fetchFeeSchedule({ testnet: params.testnet });
+  let volume14dUsd = params.volume14dUsd;
+  let wallet: { address: string; rolling14dVolumeUsd: number; currentVipTier: number } | undefined;
+  let monthlyVolumeUsd = params.monthlyVolumeUsd;
+
+  if (params.user) {
+    const client = createClient({ testnet: params.testnet });
+    const fees = await client.getUserFees({ user: params.user });
+    let vlm = 0;
+    for (const day of fees.dailyUserVlm ?? []) {
+      vlm += Number(day.userAdd ?? 0) + Number(day.userCross ?? 0);
+    }
+    const progress = resolveVipProgress(vlm, schedule.vipTiers);
+    wallet = { address: params.user, rolling14dVolumeUsd: vlm, currentVipTier: progress.currentVipTier };
+    if (volume14dUsd === undefined) volume14dUsd = vlm;
+    if (!(monthlyVolumeUsd > 0)) monthlyVolumeUsd = (vlm * 30) / 14;
+  }
+
+  const result = compareFeeTiers({
+    schedule,
+    monthlyVolumeUsd,
+    volume14dUsd,
+    market: params.market,
+    role: params.role,
+  });
+  return wallet ? { ...result, wallet } : result;
+}
+
+export function parseAddressList(values: ReadonlyArray<string | undefined>): string[] {
+  const out: string[] = [];
+  for (const value of values) {
+    if (!value) continue;
+    for (const part of value.split(',')) {
+      const addr = part.trim();
+      if (!addr) continue;
+      if (!/^0x[0-9a-fA-F]{40}$/.test(addr)) {
+        throw new Error(`Invalid wallet address: ${addr}`);
+      }
+      if (!out.some((a) => a.toLowerCase() === addr.toLowerCase())) out.push(addr);
+    }
+  }
+  return out;
+}
+
+export function summariseWalletReports(
+  reports: readonly UserFeeReport[],
+  errors: Array<{ address: string; error: string }>,
+  days: number,
+  testnet: boolean,
+): MultiWalletFeeAudit {
+  const totals = {
+    walletCount: reports.length,
+    rolling14dVolumeUsd: 0,
+    fillCount: 0,
+    totalFillNotionalUsd: 0,
+    totalTradingFeesPaidUsd: 0,
+    totalBuilderFeesPaidUsd: 0,
+    netFundingUsd: 0,
+    totalClosedPnlUsd: 0,
+    effectiveFeeBps: 0,
+    lowestPerpTakerRate: null as number | null,
+    highestPerpTakerRate: null as number | null,
+  };
+  for (const r of reports) {
+    totals.rolling14dVolumeUsd += r.rolling14dVolumeUsd;
+    totals.fillCount += r.fillCount;
+    totals.totalFillNotionalUsd += r.totalFillNotionalUsd;
+    totals.totalTradingFeesPaidUsd += r.totalTradingFeesPaidUsd;
+    totals.totalBuilderFeesPaidUsd += r.totalBuilderFeesPaidUsd;
+    totals.netFundingUsd += r.netFundingUsd;
+    totals.totalClosedPnlUsd += r.totalClosedPnlUsd;
+    totals.lowestPerpTakerRate =
+      totals.lowestPerpTakerRate === null ? r.perpTakerRate : Math.min(totals.lowestPerpTakerRate, r.perpTakerRate);
+    totals.highestPerpTakerRate =
+      totals.highestPerpTakerRate === null ? r.perpTakerRate : Math.max(totals.highestPerpTakerRate, r.perpTakerRate);
+  }
+  totals.effectiveFeeBps =
+    totals.totalFillNotionalUsd > 0 ? (totals.totalTradingFeesPaidUsd / totals.totalFillNotionalUsd) * 10_000 : 0;
+  return { network: testnet ? 'testnet' : 'mainnet', days, wallets: [...reports], errors, totals };
+}
+
+export async function fetchMultiWalletFeeAudit(
+  addresses: readonly string[],
+  days = 14,
+  options: ClientOptions = {},
+): Promise<MultiWalletFeeAudit> {
+  if (addresses.length === 0) {
+    throw new Error('Provide at least one wallet address.');
+  }
+  const reports: UserFeeReport[] = [];
+  const errors: Array<{ address: string; error: string }> = [];
+  for (const address of addresses) {
+    try {
+      reports.push(await fetchUserFeeReport(address, days, options));
+    } catch (err) {
+      errors.push({ address, error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (reports.length === 0) {
+    throw new Error(`No wallet reports could be loaded: ${errors.map((e) => `${e.address} (${e.error})`).join('; ')}`);
+  }
+  return summariseWalletReports(reports, errors, days, Boolean(options.testnet));
 }
