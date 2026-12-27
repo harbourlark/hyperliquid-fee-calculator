@@ -23,6 +23,19 @@ Powered by [`@siebly/hyperliquid-api`](https://www.npmjs.com/package/@siebly/hyp
 
 Requires Node.js 20 or newer. No API key or private key is needed for `tiers`, `calc`, `user`, `all-in`, `tiers-compare`, `margins`, or dry-run `set-leverage`.
 
+From npm, with Node.js 20 or newer:
+
+```bash
+# Run without installing
+npx --yes hyperliquid-fee-calculator --help
+
+# Or install globally, which adds the hl-fees command
+npm install -g hyperliquid-fee-calculator
+hl-fees --help
+```
+
+Or from a clone of this repository:
+
 ```bash
 git clone https://github.com/harbourlark/hyperliquid-fee-calculator.git
 cd hyperliquid-fee-calculator
